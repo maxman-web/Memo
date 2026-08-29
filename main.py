@@ -4781,4 +4781,1545 @@ async def postid_handler(event):
             f"🆔 Vault ID: `{vault_id}`"
         )
 
-    except Exception as 
+    except Exception as e:
+
+        await event.reply(
+            f"❌ Error:\n`{e}`"
+        )
+
+
+# ============================================================
+# POST PACK
+# ============================================================
+@bot.on(
+    events.NewMessage(
+        pattern=r"^/postpack"
+    )
+)
+async def postpack_handler(event):
+
+    sender = await event.get_sender()
+
+    if (
+        not AUTH_USERS
+        or sender.id not in AUTH_USERS
+    ):
+
+        return
+
+    args = event.text.split()
+
+    if len(args) < 2:
+
+        return await event.reply(
+            "❌ Usage:\n"
+            "`/postpack 100-107 Caption`"
+        )
+
+    range_str = args[1]
+
+    try:
+
+        start_id, end_id = (
+            range_str.split("-")
+        )
+
+        start_id = int(
+            start_id
+        )
+
+        end_id = int(
+            end_id
+        )
+
+    except Exception:
+
+        return await event.reply(
+            "❌ Invalid format.\n"
+            "Use `100-107`."
+        )
+
+    caption = (
+        event.text
+        .replace(
+            "/postpack",
+            "",
+            1
+        )
+        .replace(
+            range_str,
+            "",
+            1
+        )
+        .strip()
+        or
+        "🎬 **New Season Pack!**"
+    )
+
+    me = await bot.get_me()
+
+    pack_link = (
+        f"https://t.me/"
+        f"{me.username}"
+        f"?start=pack_"
+        f"{start_id}_"
+        f"{end_id}"
+    )
+
+    buttons = [
+        [
+            Button.url(
+                "📂 Get Full Season",
+                url=pack_link
+            )
+        ]
+    ]
+
+    if WEBSITE_HOME:
+
+        buttons.insert(
+            0,
+            [
+                Button.url(
+                    "🌍 Visit Website",
+                    url=WEBSITE_HOME
+                )
+            ]
+        )
+
+    poster = (
+        await event.download_media()
+        if event.photo
+        else None
+    )
+
+    try:
+
+        ok_count = 0
+
+        for item_id in range(
+            start_id,
+            end_id + 1
+        ):
+
+            if await get_vault_message(
+                item_id
+            ):
+
+                ok_count += 1
+
+        if ok_count == 0:
+
+            return await event.reply(
+                "❌ None of those IDs "
+                "contain videos."
+            )
+
+        public_msg = (
+            await send_public_card(
+                caption,
+                buttons,
+                poster
+            )
+        )
+
+        save_public_mapping(
+            public_msg.id,
+            start_id
+        )
+
+        await event.reply(
+            "✅ **Pack Published!**\n\n"
+            f"🎬 Videos available: `{ok_count}`\n"
+            f"🔗 {pack_link}"
+        )
+
+    except Exception as e:
+
+        await event.reply(
+            f"❌ Error:\n`{e}`"
+        )
+
+
+# ============================================================
+# POST
+# ============================================================
+@bot.on(
+    events.NewMessage(
+        pattern=r"^/post(?!id|pack)"
+    )
+)
+async def post_handler(event):
+
+    sender = await event.get_sender()
+
+    if (
+        not AUTH_USERS
+        or sender.id not in AUTH_USERS
+    ):
+
+        return
+
+    reply = await event.get_reply_message()
+
+    if not reply:
+
+        return await event.reply(
+            "⚠️ Reply to a Vault ID message."
+        )
+
+    vault_id = None
+
+    for line in (
+        reply.text or ""
+    ).split("\n"):
+
+        if "Vault ID:" in line:
+
+            vault_id = re.sub(
+                r"[^0-9]",
+                "",
+                line.split(
+                    "Vault ID:",
+                    1
+                )[1]
+            )
+
+    if not vault_id:
+
+        return await event.reply(
+            "❌ No Vault ID found."
+        )
+
+    vault_msg = await get_vault_message(
+        int(vault_id)
+    )
+
+    if not vault_msg:
+
+        return await event.reply(
+            "❌ Vault ID does not exist "
+            "or is not a video."
+        )
+
+    caption = (
+        event.text
+        .replace(
+            "/post",
+            "",
+            1
+        )
+        .strip()
+        or
+        "🎬 **New Movie Uploaded!**"
+    )
+
+    me = await bot.get_me()
+
+    deep_link = (
+        f"https://t.me/"
+        f"{me.username}"
+        f"?start={vault_id}"
+    )
+
+    buttons = []
+
+    if WEBSITE_HOME:
+
+        buttons.append(
+            [
+                Button.url(
+                    "🌍 Visit Website",
+                    url=WEBSITE_HOME
+                )
+            ]
+        )
+
+    buttons.append(
+        [
+            Button.url(
+                "📂 Get File",
+                url=deep_link
+            )
+        ]
+    )
+
+    poster = (
+        await event.download_media()
+        if event.photo
+        else None
+    )
+
+    try:
+
+        public_msg = (
+            await send_public_card(
+                caption,
+                buttons,
+                poster
+            )
+        )
+
+        save_public_mapping(
+            public_msg.id,
+            int(vault_id)
+        )
+
+        await event.reply(
+            "✅ **Published!**\n\n"
+            f"🆔 Vault ID: `{vault_id}`"
+        )
+
+    except Exception as e:
+
+        await event.reply(
+            f"❌ Error:\n`{e}`"
+        )
+
+
+# ============================================================
+# CORE MIRROR PROCESSOR
+# ============================================================
+async def process_task(
+    event,
+    source,
+    name,
+    thumb_path
+):
+
+    name = sanitize_filename(
+        name
+    )
+
+    if not is_video_filename(
+        name
+    ):
+
+        await event.reply(
+            f"❌ Rejected `{name}`\n\n"
+            "Only supported video formats "
+            "can be mirrored."
+        )
+
+        return False
+
+    status_msg = await event.reply(
+        f"⏳ **Initializing:** `{name}`..."
+    )
+
+    last_time = [0]
+
+    current_thumb = thumb_path
+
+    try:
+
+        # ----------------------------------------------------
+        # URL SOURCE
+        # ----------------------------------------------------
+        if isinstance(
+            source,
+            str
+        ):
+
+            await status_msg.edit(
+                "🚀 **Downloading video URL...**"
+            )
+
+            headers = {
+                "User-Agent":
+                "Mozilla/5.0"
+            }
+
+            timeout = aiohttp.ClientTimeout(
+                total=3600
+            )
+
+            async with aiohttp.ClientSession(
+                timeout=timeout
+            ) as session:
+
+                async with session.get(
+                    source,
+                    headers=headers,
+                    allow_redirects=True
+                ) as resp:
+
+                    if resp.status != 200:
+
+                        await status_msg.edit(
+                            f"❌ Server returned "
+                            f"`{resp.status}`"
+                        )
+
+                        return False
+
+                    content_type = (
+                        resp.headers.get(
+                            "Content-Type",
+                            ""
+                        ).lower()
+                    )
+
+                    # If the server explicitly says
+                    # image/pdf/text, reject it.
+                    if (
+                        content_type.startswith(
+                            "image/"
+                        )
+                        or
+                        content_type.startswith(
+                            "text/"
+                        )
+                        or
+                        "application/pdf"
+                        in content_type
+                    ):
+
+                        await status_msg.edit(
+                            "❌ URL is not a video."
+                        )
+
+                        return False
+
+                    total = int(
+                        resp.headers.get(
+                            "content-length",
+                            0
+                        )
+                    )
+
+                    current = 0
+
+                    async with aiofiles.open(
+                        name,
+                        "wb"
+                    ) as f:
+
+                        async for chunk in (
+                            resp.content.iter_chunked(
+                                10 * 1024 * 1024
+                            )
+                        ):
+
+                            await f.write(
+                                chunk
+                            )
+
+                            current += len(
+                                chunk
+                            )
+
+                            await progress_bar(
+                                current,
+                                total,
+                                status_msg,
+                                "⬇️ **Downloading...**",
+                                last_time
+                            )
+
+            if not os.path.exists(
+                name
+            ):
+
+                await status_msg.edit(
+                    "❌ Download produced no file."
+                )
+
+                return False
+
+            if os.path.getsize(
+                name
+            ) <= 0:
+
+                await status_msg.edit(
+                    "❌ Downloaded file is empty."
+                )
+
+                return False
+
+        # ----------------------------------------------------
+        # TELEGRAM SOURCE
+        # ----------------------------------------------------
+        else:
+
+            if not is_video_message(
+                source
+            ):
+
+                await status_msg.edit(
+                    "❌ Telegram source is not "
+                    "a supported video."
+                )
+
+                return False
+
+            await status_msg.edit(
+                "📥 **Downloading video "
+                "from Telegram...**"
+            )
+
+            async def dl_callback(
+                current,
+                total
+            ):
+
+                await progress_bar(
+                    current,
+                    total,
+                    status_msg,
+                    "📥 **Downloading...**",
+                    last_time
+                )
+
+            success = await smart_download(
+                bot,
+                source,
+                name,
+                dl_callback
+            )
+
+            if not success:
+
+                await status_msg.edit(
+                    "❌ Telegram video "
+                    "download failed."
+                )
+
+                return False
+
+        # ----------------------------------------------------
+        # GENERATE THUMBNAIL
+        # ----------------------------------------------------
+        if not current_thumb:
+
+            generated_thumb = (
+                f"{name}_thumb.jpg"
+            )
+
+            cmd = [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                "00:00:05",
+                "-i",
+                name,
+                "-frames:v",
+                "1",
+                "-y",
+                generated_thumb
+            ]
+
+            process = (
+                await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL
+                )
+            )
+
+            try:
+
+                await asyncio.wait_for(
+                    process.wait(),
+                    timeout=30
+                )
+
+            except asyncio.TimeoutError:
+
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+
+            if os.path.exists(
+                generated_thumb
+            ):
+
+                current_thumb = (
+                    generated_thumb
+                )
+
+        # ----------------------------------------------------
+        # UPLOAD TO PRIVATE VAULT
+        # ----------------------------------------------------
+        await status_msg.edit(
+            "⚡ **Uploading video to Vault...**"
+        )
+
+        last_time = [0]
+
+        async def up_callback(
+            current,
+            total
+        ):
+
+            await progress_bar(
+                current,
+                total,
+                status_msg,
+                "☁️ **Uploading to Vault...**",
+                last_time
+            )
+
+        try:
+
+            vault_msg = await bot.send_file(
+                DB_CHANNEL_ID,
+                file=name,
+                caption=f"🔒 {name}",
+                thumb=current_thumb,
+                supports_streaming=True,
+                progress_callback=up_callback
+            )
+
+        except Exception as e:
+
+            await status_msg.edit(
+                f"❌ Vault upload failed:\n`{e}`"
+            )
+
+            return False
+
+        if not is_video_message(
+            vault_msg
+        ):
+
+            try:
+                await vault_msg.delete()
+            except Exception:
+                pass
+
+            await status_msg.edit(
+                "❌ Uploaded item was not "
+                "recognized as a video."
+            )
+
+            return False
+
+        add_vault_item(
+            vault_msg.id,
+            name
+        )
+
+        # ----------------------------------------------------
+        # OPTIONAL DOOD UPLOAD
+        # ----------------------------------------------------
+        dood_link = None
+
+        if DOOD_KEY:
+
+            await status_msg.edit(
+                "⚡ **Uploading to Doodstream...**"
+            )
+
+            try:
+
+                async with aiohttp.ClientSession() as session:
+
+                    api_url = (
+                        "https://doodapi.co/api/"
+                        "upload/server"
+                    )
+
+                    async with session.get(
+                        api_url,
+                        params={
+                            "key": DOOD_KEY
+                        }
+                    ) as response:
+
+                        data = await response.json()
+
+                    if data.get(
+                        "status"
+                    ) == 200:
+
+                        upload_url = (
+                            data.get(
+                                "result"
+                            )
+                        )
+
+                        if upload_url:
+
+                            form = aiohttp.FormData()
+
+                            with open(
+                                name,
+                                "rb"
+                            ) as file_handle:
+
+                                form.add_field(
+                                    "api_key",
+                                    DOOD_KEY
+                                )
+
+                                form.add_field(
+                                    "file",
+                                    file_handle,
+                                    filename=name
+                                )
+
+                                async with session.post(
+                                    upload_url,
+                                    data=form,
+                                    timeout=7200
+                                ) as response:
+
+                                    dood_data = (
+                                        await response.json()
+                                    )
+
+                            if (
+                                dood_data.get(
+                                    "status"
+                                )
+                                == 200
+                            ):
+
+                                result = (
+                                    dood_data.get(
+                                        "result",
+                                        []
+                                    )
+                                )
+
+                                if result:
+
+                                    raw_link = (
+                                        result[0].get(
+                                            "download_url"
+                                        )
+                                    )
+
+                                    dood_link = (
+                                        fix_dood_link(
+                                            raw_link
+                                        )
+                                    )
+
+            except Exception as e:
+
+                print(
+                    f"Dood upload failed: {e}"
+                )
+
+        # ----------------------------------------------------
+        # FINAL
+        # ----------------------------------------------------
+        stream_url = (
+            f"{BASE_URL}/stream/"
+            f"{vault_msg.id}"
+            if BASE_URL
+            else "N/A"
+        )
+
+        final_msg = (
+            "✅ **Mirror Complete!**\n\n"
+            f"📂 **Vault ID:** "
+            f"`{vault_msg.id}`\n"
+            f"🎬 **File:** `{name}`\n"
+            f"📦 **Size:** "
+            f"`{human_size(os.path.getsize(name))}`\n"
+            f"🌐 **Stream:** {stream_url}\n"
+        )
+
+        if dood_link:
+
+            final_msg += (
+                f"🔗 **Dood:** {dood_link}\n"
+            )
+
+        final_msg += (
+            "\n👇 Reply with Photo + `/post` "
+            "to publish."
+        )
+
+        await status_msg.edit(
+            final_msg
+        )
+
+        return True
+
+    except Exception as e:
+
+        try:
+
+            await status_msg.edit(
+                f"❌ Error:\n`{e}`"
+            )
+
+        except Exception:
+            pass
+
+        return False
+
+    finally:
+
+        if os.path.exists(
+            name
+        ):
+
+            try:
+                os.remove(
+                    name
+                )
+            except Exception:
+                pass
+
+        if (
+            current_thumb
+            and current_thumb != thumb_path
+            and os.path.exists(
+                current_thumb
+            )
+        ):
+
+            try:
+                os.remove(
+                    current_thumb
+                )
+            except Exception:
+                pass
+
+
+# ============================================================
+# QUEUE WORKER
+# ============================================================
+async def worker(
+    worker_id=1
+):
+
+    print(
+        f"👷 Queue Worker {worker_id} Started"
+    )
+
+    while True:
+
+        task_data = (
+            await WORK_QUEUE.get()
+        )
+
+        event, source, name, thumb_path = (
+            task_data
+        )
+
+        try:
+
+            await process_task(
+                event,
+                source,
+                name,
+                thumb_path
+            )
+
+        except Exception as e:
+
+            print(
+                f"Worker {worker_id} failed: {e}"
+            )
+
+            try:
+
+                await event.reply(
+                    f"❌ Task failed:\n`{e}`"
+                )
+
+            except Exception:
+                pass
+
+        finally:
+
+            WORK_QUEUE.task_done()
+
+            await asyncio.sleep(
+                2
+            )
+
+
+# ============================================================
+# MIRROR COMMAND
+# ============================================================
+@bot.on(
+    events.NewMessage(
+        pattern=r"^/mirror"
+    )
+)
+async def handler(event):
+
+    sender = await event.get_sender()
+
+    if (
+        not AUTH_USERS
+        or sender.id not in AUTH_USERS
+    ):
+
+        return
+
+    reply = await event.get_reply_message()
+
+    batch_thumb = (
+        await event.download_media()
+        if event.photo
+        else (
+            await reply.download_media()
+            if reply and reply.photo
+            else None
+        )
+    )
+
+    tasks = []
+
+    # --------------------------------------------------------
+    # Reply to Telegram video
+    # --------------------------------------------------------
+    if (
+        reply
+        and is_video_message(reply)
+    ):
+
+        parts = event.text.split(
+            " ",
+            1
+        )
+
+        requested_name = (
+            parts[1].strip()
+            if len(parts) > 1
+            else get_message_filename_or_fallback(
+                reply
+            )
+        )
+
+        requested_name = sanitize_filename(
+            requested_name
+        )
+
+        if not is_video_filename(
+            requested_name
+        ):
+
+            # If user did not explicitly provide
+            # an extension, use Telegram's extension.
+            original_name = (
+                get_message_filename_or_fallback(
+                    reply
+                )
+            )
+
+            if is_video_filename(
+                original_name
+            ):
+
+                requested_name = (
+                    original_name
+                )
+
+        if not is_video_filename(
+            requested_name
+        ):
+
+            return await event.reply(
+                "❌ Please provide a valid "
+                "video filename.\n\n"
+                "Example:\n"
+                "`/mirror Movie.mkv`"
+            )
+
+        tasks.append(
+            (
+                reply,
+                requested_name
+            )
+        )
+
+    # --------------------------------------------------------
+    # URL pairs
+    #
+    # /mirror url1 name1.mp4 url2 name2.mkv
+    # --------------------------------------------------------
+    else:
+
+        parts = event.text.split()
+
+        if (
+            len(parts) > 1
+            and (
+                len(parts[1:])
+                % 2 != 0
+            )
+        ):
+
+            return await event.reply(
+                "❌ Each URL must have "
+                "a filename.\n\n"
+                "Example:\n"
+                "`/mirror URL1 Movie.mp4`"
+            )
+
+        for i in range(
+            1,
+            len(parts),
+            2
+        ):
+
+            if i + 1 >= len(parts):
+                break
+
+            source = parts[i]
+            name = sanitize_filename(
+                parts[i + 1]
+            )
+
+            if not is_video_filename(
+                name
+            ):
+
+                continue
+
+            tasks.append(
+                (
+                    source,
+                    name
+                )
+            )
+
+    if not tasks:
+
+        return await event.reply(
+            "❌ No valid videos found.\n\n"
+            "Usage:\n"
+            "`/mirror link1 movie.mp4`\n\n"
+            "Or reply to a video:\n"
+            "`/mirror Movie.mkv`\n\n"
+            "Supported:\n"
+            "MP4 • MKV • AVI • MOV • WEBM • "
+            "M4V • TS • MPEG • MPG • 3GP • "
+            "FLV • WMV • OGV"
+        )
+
+    position = (
+        WORK_QUEUE.qsize()
+        + 1
+    )
+
+    await event.reply(
+        f"📥 **Added to Queue**\n"
+        f"🎬 Videos: `{len(tasks)}`\n"
+        f"📍 Position: `{position}`"
+    )
+
+    for source, name in tasks:
+
+        await WORK_QUEUE.put(
+            (
+                event,
+                source,
+                name,
+                batch_thumb
+            )
+        )
+
+
+# ============================================================
+# WEB STREAMING
+# ============================================================
+async def stream_handler(
+    request
+):
+
+    async with STREAM_SEMAPHORE:
+
+        try:
+
+            msg_id = int(
+                request.match_info[
+                    "msg_id"
+                ]
+            )
+
+            message = await bot.get_messages(
+                DB_CHANNEL_ID,
+                ids=msg_id
+            )
+
+            if (
+                not message
+                or not message.file
+                or not is_video_message(message)
+            ):
+
+                return web.Response(
+                    status=404,
+                    text="Video not found"
+                )
+
+            file_name = (
+                get_message_filename(
+                    message
+                )
+                or
+                "video.mp4"
+            )
+
+            file_name = sanitize_filename(
+                file_name
+            )
+
+            file_size = (
+                getattr(
+                    message.document,
+                    "size",
+                    None
+                )
+            )
+
+            if not file_size:
+
+                return web.Response(
+                    status=404,
+                    text="Video size unavailable"
+                )
+
+            mime_type = (
+                getattr(
+                    message.document,
+                    "mime_type",
+                    None
+                )
+                or
+                mimetypes.guess_type(
+                    file_name
+                )[0]
+                or
+                "video/mp4"
+            )
+
+            range_header = (
+                request.headers.get(
+                    "Range"
+                )
+            )
+
+            start = 0
+            end = file_size - 1
+
+            if range_header:
+
+                match = re.match(
+                    r"bytes=(\d*)-(\d*)",
+                    range_header
+                )
+
+                if not match:
+
+                    return web.Response(
+                        status=416
+                    )
+
+                start_raw = (
+                    match.group(1)
+                )
+
+                end_raw = (
+                    match.group(2)
+                )
+
+                if (
+                    not start_raw
+                    and not end_raw
+                ):
+
+                    return web.Response(
+                        status=416
+                    )
+
+                # bytes=-500000
+                if not start_raw:
+
+                    suffix_length = int(
+                        end_raw
+                    )
+
+                    if suffix_length <= 0:
+
+                        return web.Response(
+                            status=416
+                        )
+
+                    start = max(
+                        file_size
+                        - suffix_length,
+                        0
+                    )
+
+                else:
+
+                    start = int(
+                        start_raw
+                    )
+
+                    if end_raw:
+
+                        end = min(
+                            int(end_raw),
+                            file_size - 1
+                        )
+
+            if start >= file_size:
+
+                response = web.Response(
+                    status=416
+                )
+
+                response.headers[
+                    "Content-Range"
+                ] = (
+                    f"bytes */{file_size}"
+                )
+
+                return response
+
+            end = min(
+                end,
+                file_size - 1
+            )
+
+            if end < start:
+
+                response = web.Response(
+                    status=416
+                )
+
+                response.headers[
+                    "Content-Range"
+                ] = (
+                    f"bytes */{file_size}"
+                )
+
+                return response
+
+            content_length = (
+                end
+                - start
+                + 1
+            )
+
+            status_code = (
+                206
+                if range_header
+                else 200
+            )
+
+            response = web.StreamResponse(
+                status=status_code
+            )
+
+            response.headers[
+                "Content-Type"
+            ] = mime_type
+
+            response.headers[
+                "Accept-Ranges"
+            ] = "bytes"
+
+            response.headers[
+                "Content-Length"
+            ] = str(
+                content_length
+            )
+
+            if range_header:
+
+                response.headers[
+                    "Content-Range"
+                ] = (
+                    f"bytes {start}-{end}/"
+                    f"{file_size}"
+                )
+
+            response.headers[
+                "Content-Disposition"
+            ] = (
+                'inline; filename="'
+                f'{file_name}"'
+            )
+
+            response.headers[
+                "Cache-Control"
+            ] = (
+                "public, max-age=3600"
+            )
+
+            await response.prepare(
+                request
+            )
+
+            # HEAD requests should return
+            # headers but no body.
+            if request.method == "HEAD":
+
+                await response.write_eof()
+
+                return response
+
+            # Align Telegram download offset
+            # to the 1MB boundary.
+            offset_limit = (
+                STREAM_CHUNK_SIZE
+            )
+
+            chunk_start = (
+                start
+                - (
+                    start
+                    % offset_limit
+                )
+            )
+
+            remaining = (
+                content_length
+            )
+
+            async for chunk in bot.iter_download(
+                message.media,
+                offset=chunk_start,
+                request_size=offset_limit
+            ):
+
+                if chunk_start < start:
+
+                    slice_start = (
+                        start
+                        - chunk_start
+                    )
+
+                    chunk = chunk[
+                        slice_start:
+                    ]
+
+                    chunk_start = start
+
+                if len(chunk) > remaining:
+
+                    chunk = chunk[
+                        :remaining
+                    ]
+
+                if not chunk:
+                    break
+
+                await response.write(
+                    chunk
+                )
+
+                remaining -= len(
+                    chunk
+                )
+
+                chunk_start += len(
+                    chunk
+                )
+
+                if remaining <= 0:
+                    break
+
+            await response.write_eof()
+
+            return response
+
+        except asyncio.CancelledError:
+
+            raise
+
+        except Exception as e:
+
+            print(
+                f"Streaming error: {e}"
+            )
+
+            return web.Response(
+                status=500,
+                text="Streaming error"
+            )
+
+
+# ============================================================
+# WEB ROOT
+# ============================================================
+async def root_handler(
+    request
+):
+
+    return web.Response(
+        text=(
+            "🚀 MaxCinema Bot is Running\n"
+            "🎬 Video Streaming Service"
+        )
+    )
+
+
+# ============================================================
+# WEB HEALTH
+# ============================================================
+async def web_health_handler(
+    request
+):
+
+    return web.json_response(
+        {
+            "status": "ok",
+            "service": "MaxCinema",
+            "database": (
+                "postgresql"
+                if USE_POSTGRES
+                else "sqlite"
+            ),
+            "videos": get_vault_count(),
+            "queue": WORK_QUEUE.qsize(),
+        }
+    )
+
+
+# ============================================================
+# WEB SERVER
+# ============================================================
+async def start_web_server():
+
+    app = web.Application(
+        client_max_size=1024 ** 4
+    )
+
+    app.add_routes(
+        [
+            web.get(
+                "/",
+                root_handler
+            ),
+            web.get(
+                "/health",
+                web_health_handler
+            ),
+            web.get(
+                "/stream/{msg_id}",
+                stream_handler,
+                allow_head=False
+            ),
+            web.head(
+                "/stream/{msg_id}",
+                stream_handler
+            )
+        ]
+    )
+
+    runner = web.AppRunner(
+        app,
+        access_log=None
+    )
+
+    await runner.setup()
+
+    port = int(
+        os.environ.get(
+            "PORT",
+            "10000"
+        )
+    )
+
+    site = web.TCPSite(
+        runner,
+        "0.0.0.0",
+        port
+    )
+
+    await site.start()
+
+    print(
+        f"✅ Web Server Started "
+        f"on Port {port}"
+    )
+
+
+# ============================================================
+# STARTUP
+# ============================================================
+async def startup_tasks():
+
+    await sync_database_from_tg()
+
+    asyncio.create_task(
+        start_web_server()
+    )
+
+    for i in range(
+        QUEUE_WORKERS
+    ):
+
+        asyncio.create_task(
+            worker(
+                i + 1
+            )
+        )
+
+
+# ============================================================
+# MAIN
+# ============================================================
+if __name__ == "__main__":
+
+    print(
+        "=========================================="
+    )
+
+    print(
+        "🎬 MAXCINEMA VIDEO BOT"
+    )
+
+    print(
+        "=========================================="
+    )
+
+    print(
+        f"🔒 Private Vault: "
+        f"{DB_CHANNEL_ID}"
+    )
+
+    print(
+        f"📦 Public Migration Source: "
+        f"{PUBLIC_DB_CHANNEL_ID}"
+    )
+
+    print(
+        f"🐘 PostgreSQL: "
+        f"{USE_POSTGRES}"
+    )
+
+    print(
+        f"👷 Queue Workers: "
+        f"{QUEUE_WORKERS}"
+    )
+
+    print(
+        f"🌐 Stream Concurrency: "
+        f"{STREAM_CONCURRENCY}"
+    )
+
+    print(
+        "🎬 Video-only mode: ENABLED"
+    )
+
+    print(
+        "=========================================="
+    )
+
+    bot.start(
+        bot_token=BOT_TOKEN
+    )
+
+    bot.loop.run_until_complete(
+        startup_tasks()
+    )
+
+    bot.run_until_disconnected()
