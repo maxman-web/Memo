@@ -1,5 +1,9 @@
 import os
 import time
+import json
+import shlex
+import shutil
+import tempfile
 import asyncio
 import aiohttp
 import aiofiles
@@ -9,8 +13,10 @@ import mimetypes
 import difflib
 from pathlib import Path
 from datetime import datetime, timezone
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from aiohttp import web
 from telethon import TelegramClient, events, Button, functions, types
+from telethon.errors import FloodWaitError
 from telethon.network import ConnectionTcpIntermediate
 
 
@@ -36,11 +42,10 @@ str_api_id = os.environ.get("API_ID", "").strip()
 API_HASH = os.environ.get("API_HASH", "").strip()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 
-DOOD_KEY = os.environ.get("DOOD_KEY", "").strip()
-
 WEBSITE_HOME = os.environ.get("WEBSITE_HOME", "").strip()
 CHANNEL_LINK = os.environ.get("CHANNEL_LINK", "").strip()
 BASE_URL = os.environ.get("BASE_URL", "").strip().rstrip("/")
+MIRROR_DEFAULT_REFERER = os.environ.get("MIRROR_DEFAULT_REFERER", "").strip()
 
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
@@ -2316,51 +2321,331 @@ async def send_public_card(
 
 
 # ============================================================
-# DOOD LINK
+# MIRROR URL, FILENAME & VIDEO PROBE HELPERS
 # ============================================================
-def fix_dood_link(link):
+TELEGRAM_BOT_MAX_UPLOAD_BYTES = 2000 * 1024 * 1024  # 2000 MiB bot upload ceiling
+HTTP_DOWNLOAD_CHUNK_BYTES = 1024 * 1024             # 1 MiB safe streaming chunk
+HTTP_DOWNLOAD_MAX_RETRIES = 4
 
-    if not link:
+_MARKDOWN_LINK_RE = re.compile(r"^\[([^\]]*)\]\((https?://[^)\s]+)\)$", re.IGNORECASE)
+_INLINE_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_CONTENT_DISP_UTF8_RE = re.compile(r"filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)")
+_CONTENT_DISP_PLAIN_RE = re.compile(r'filename\s*=\s*"?([^";]+)"?', re.IGNORECASE)
+
+_MIME_TO_EXT = {
+    "video/mp4": ".mp4",
+    "video/x-matroska": ".mkv",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "video/x-msvideo": ".avi",
+    "video/x-ms-wmv": ".wmv",
+    "video/mpeg": ".mpeg",
+    "video/3gpp": ".3gp",
+    "video/x-flv": ".flv",
+    "video/ogg": ".ogv",
+    "video/mp2t": ".ts",
+}
+
+
+def clean_mirror_url(raw_url):
+    """Unwrap Markdown/Telegram-formatted links and return a clean HTTP(S) URL or None."""
+    if not raw_url:
         return None
 
-    bad_domains = [
-        "dsvplay.com",
-        "dood.re",
-        "dood.wf",
-        "dood.cx",
-        "dood.sh",
-        "dood.pm",
-        "dood.to",
-        "dood.so",
-        "dood.la"
+    candidate = str(raw_url).strip().strip("<>\"'")
+
+    # Telethon's event.text formats links as [text](https://...) — unwrap if present
+    md_match = _MARKDOWN_LINK_RE.match(candidate)
+    if md_match:
+        candidate = md_match.group(2).strip()
+    elif "](" in candidate and candidate.startswith("[") and candidate.endswith(")"):
+        candidate = candidate.split("](", 1)[1][:-1].strip()
+
+    # Strip accidental trailing punctuation from pasted messages
+    candidate = candidate.rstrip(".,;)")
+
+    try:
+        parsed = urlsplit(candidate)
+    except Exception:
+        return None
+
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+
+    # Encode raw spaces or unsafe chars without double-encoding existing %XX escapes
+    safe_path = quote(unquote(parsed.path), safe="/:@!$&'()*+,;=-._~")
+    safe_query = quote(unquote(parsed.query), safe="=&/:@!$'()*+,;?-._~")
+    return urlunsplit((parsed.scheme, parsed.netloc, safe_path, safe_query, ""))
+
+
+def infer_filename_from_url(url, content_disposition=None, content_type=None):
+    """Derive a sanitized video filename from headers or URL path."""
+    raw_name = None
+
+    if content_disposition:
+        m_utf8 = _CONTENT_DISP_UTF8_RE.search(content_disposition)
+        if m_utf8:
+            raw_name = unquote(m_utf8.group(1).strip())
+        else:
+            m_plain = _CONTENT_DISP_PLAIN_RE.search(content_disposition)
+            if m_plain:
+                raw_name = unquote(m_plain.group(1).strip())
+
+    if not raw_name and url:
+        try:
+            path_part = unquote(urlsplit(url).path or "")
+            base = os.path.basename(path_part.rstrip("/"))
+            if base:
+                raw_name = base
+        except Exception:
+            pass
+
+    name = sanitize_filename(raw_name or "video.mp4")
+
+    if not is_video_filename(name):
+        mime = (content_type or "").lower().split(";", 1)[0].strip()
+        ext = _MIME_TO_EXT.get(mime, ".mp4")
+        stem = Path(name).stem or "video"
+        name = sanitize_filename(f"{stem}{ext}")
+
+    return name
+
+
+def ensure_video_extension(requested_name, fallback_url=None, content_type=None):
+    """Ensure a user-supplied filename ends with a supported video extension."""
+    cleaned = sanitize_filename(requested_name)
+    if is_video_filename(cleaned):
+        return cleaned
+
+    ext = ""
+    if fallback_url:
+        try:
+            url_ext = get_extension(os.path.basename(unquote(urlsplit(fallback_url).path or "")))
+            if url_ext in VIDEO_EXTENSIONS:
+                ext = url_ext
+        except Exception:
+            pass
+
+    if not ext and content_type:
+        mime = content_type.lower().split(";", 1)[0].strip()
+        ext = _MIME_TO_EXT.get(mime, "")
+
+    if not ext:
+        ext = ".mp4"
+
+    return sanitize_filename(f"{cleaned}{ext}")
+
+
+_REF_FLAG_RE = re.compile(r"^(?:ref|referer)=(.+)$", re.IGNORECASE)
+
+
+def _parse_curl_mirror(body):
+    """Parse a pasted `curl` or `!curl` command into ([(url, name)], headers_dict)."""
+    normalized = re.sub(r"\\\s*\r?\n", " ", body).strip()
+    if normalized.startswith("!"):
+        normalized = normalized[1:].strip()
+
+    try:
+        tokens = shlex.split(normalized)
+    except ValueError:
+        tokens = normalized.split()
+
+    if not tokens or tokens[0].lower() != "curl":
+        return [], {}
+
+    headers = {}
+    output_name = None
+    found_urls = []
+
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-H", "--header") and i + 1 < len(tokens):
+            hdr = tokens[i + 1]
+            if ":" in hdr:
+                k, v = hdr.split(":", 1)
+                headers[k.strip()] = v.strip()
+            i += 2
+            continue
+        if tok in ("-A", "--user-agent") and i + 1 < len(tokens):
+            headers["User-Agent"] = tokens[i + 1].strip()
+            i += 2
+            continue
+        if tok in ("-e", "--referer") and i + 1 < len(tokens):
+            headers["Referer"] = tokens[i + 1].strip()
+            i += 2
+            continue
+        if tok in ("-b", "--cookie") and i + 1 < len(tokens):
+            headers["Cookie"] = tokens[i + 1].strip()
+            i += 2
+            continue
+        if tok in ("-o", "--output") and i + 1 < len(tokens):
+            out_raw = os.path.basename(tokens[i + 1].replace("\\", "/").strip())
+            if out_raw:
+                output_name = out_raw
+            i += 2
+            continue
+        if tok.startswith("-"):
+            # Skip flags that take no value (-L, -f, -s, -S, -k, etc.)
+            i += 1
+            continue
+
+        cu = clean_mirror_url(tok)
+        if cu:
+            found_urls.append(cu)
+        i += 1
+
+    tasks = []
+    for idx, url in enumerate(found_urls):
+        name = None
+        if idx == 0 and output_name:
+            name = ensure_video_extension(output_name, fallback_url=url)
+        tasks.append((url, name))
+
+    return tasks, headers
+
+
+def parse_mirror_command(raw_text, entity_urls=None):
+    """Parse /mirror arguments into (tasks, custom_headers).
+
+    Supports:
+      - /mirror https://example.com/movie.mp4
+      - /mirror https://example.com/movie.mp4 MyMovie.mp4
+      - /mirror https://example.com/movie.mp4 MyMovie.mp4 ref=https://scenepacks.com/
+      - /mirror !curl -L -f -H "Referer: https://scenepacks.com/" -o "Movie.mp4" "https://..."
+      - Multi-line lists of `url [optional name]`
+    """
+    text = (raw_text or "").strip()
+    body = re.sub(r"^/mirror(?:@\w+)?", "", text, count=1, flags=re.IGNORECASE).strip()
+    custom_headers = {}
+
+    if not body and entity_urls:
+        tasks = []
+        for u in entity_urls:
+            cu = clean_mirror_url(u)
+            if cu:
+                tasks.append((cu, None))
+        return tasks, custom_headers
+
+    if not body:
+        return [], custom_headers
+
+    # Detect pasted curl / !curl command
+    if re.match(r"^!?\s*curl\b", body, re.IGNORECASE):
+        curl_tasks, curl_headers = _parse_curl_mirror(body)
+        if curl_tasks:
+            return curl_tasks, curl_headers
+
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+
+    # Extract any standalone `ref=...` / `referer=...` lines
+    filtered_lines = []
+    for line in lines:
+        m_ref = _REF_FLAG_RE.match(line)
+        if m_ref:
+            ref_url = clean_mirror_url(m_ref.group(1))
+            if ref_url:
+                custom_headers["Referer"] = ref_url
+            continue
+        filtered_lines.append(line)
+
+    lines = filtered_lines
+    tasks = []
+
+    # Multi-line mode: each line has `url [optional filename] [optional ref=...]`
+    if len(lines) > 1:
+        for line in lines:
+            parts = line.split()
+            clean_parts = []
+            for p in parts:
+                m_ref = _REF_FLAG_RE.match(p)
+                if m_ref:
+                    ref_url = clean_mirror_url(m_ref.group(1))
+                    if ref_url:
+                        custom_headers["Referer"] = ref_url
+                else:
+                    clean_parts.append(p)
+            if not clean_parts:
+                continue
+            url = clean_mirror_url(clean_parts[0])
+            if not url:
+                continue
+            custom_name = " ".join(clean_parts[1:]).strip() if len(clean_parts) > 1 else None
+            if custom_name:
+                custom_name = ensure_video_extension(custom_name, fallback_url=url)
+            tasks.append((url, custom_name))
+        if tasks:
+            return tasks, custom_headers
+
+    # Single-line mode: strip inline `ref=...` / `referer=...` tokens first
+    raw_tokens = " ".join(lines).split()
+    tokens = []
+    for tok in raw_tokens:
+        m_ref = _REF_FLAG_RE.match(tok)
+        if m_ref:
+            ref_url = clean_mirror_url(m_ref.group(1))
+            if ref_url:
+                custom_headers["Referer"] = ref_url
+        else:
+            tokens.append(tok)
+
+    url_positions = []
+    for idx, tok in enumerate(tokens):
+        cu = clean_mirror_url(tok)
+        if cu:
+            url_positions.append((idx, cu))
+
+    if not url_positions and entity_urls:
+        for u in entity_urls:
+            cu = clean_mirror_url(u)
+            if cu:
+                tasks.append((cu, None))
+        return tasks, custom_headers
+
+    for pos_idx, (tok_idx, cu) in enumerate(url_positions):
+        next_url_idx = url_positions[pos_idx + 1][0] if pos_idx + 1 < len(url_positions) else len(tokens)
+        name_tokens = tokens[tok_idx + 1:next_url_idx]
+        custom_name = " ".join(name_tokens).strip() if name_tokens else None
+        if custom_name:
+            custom_name = ensure_video_extension(custom_name, fallback_url=cu)
+        tasks.append((cu, custom_name))
+
+    return tasks, custom_headers
+
+
+def parse_mirror_text(raw_text, entity_urls=None):
+    """Backward-compatible wrapper returning only the parsed (url, name) task list."""
+    tasks, _ = parse_mirror_command(raw_text, entity_urls=entity_urls)
+    return tasks
+
+
+async def probe_video_metadata(file_path):
+    """Use ffprobe to extract (duration, width, height) for Telegram streaming attributes."""
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height:format=duration",
+        "-of", "json",
+        file_path,
     ]
-
-    clean_link = link
-
-    for domain in bad_domains:
-
-        if domain in clean_link:
-
-            clean_link = clean_link.replace(
-                domain,
-                "myvidplay.com"
-            )
-
-            break
-
-    if (
-        "myvidplay.com"
-        not in clean_link
-        and "http" in clean_link
-    ):
-
-        clean_link = re.sub(
-            r"https?://[^/]+",
-            "https://myvidplay.com",
-            clean_link
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
-
-    return clean_link
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+        if proc.returncode != 0 or not stdout:
+            return 0, 0, 0
+        info = json.loads(stdout.decode("utf-8", errors="ignore"))
+        duration = int(float((info.get("format") or {}).get("duration") or 0))
+        streams = info.get("streams") or []
+        width = int(streams[0].get("width") or 0) if streams else 0
+        height = int(streams[0].get("height") or 0) if streams else 0
+        return max(0, duration), max(0, width), max(0, height)
+    except Exception:
+        return 0, 0, 0
 
 
 # ============================================================
@@ -2619,6 +2904,9 @@ async def progress_bar(
 
         last_time_ref[0] = now
 
+    except FloodWaitError as fw:
+        last_time_ref[0] = now + max(5, int(getattr(fw, "seconds", 10)))
+
     except Exception:
         pass
 
@@ -2639,26 +2927,23 @@ async def smart_download(
 
         return False
 
-    filename = sanitize_filename(
-        filename
-    )
-
-    if not is_video_filename(
-        filename
-    ):
-
+    dir_name = os.path.dirname(str(filename))
+    base_name = sanitize_filename(os.path.basename(str(filename)))
+    if not is_video_filename(base_name):
         return False
+
+    target_path = os.path.join(dir_name, base_name) if dir_name else base_name
 
     try:
 
         await client.download_media(
             message,
-            file=filename,
+            file=target_path,
             progress_callback=progress_callback
         )
 
         if os.path.exists(
-            filename
+            target_path
         ):
 
             return True
@@ -2685,12 +2970,12 @@ async def smart_download(
 
             await client.download_media(
                 message.media.document,
-                file=filename,
+                file=target_path,
                 progress_callback=progress_callback
             )
 
             if os.path.exists(
-                filename
+                target_path
             ):
 
                 return True
@@ -3889,7 +4174,8 @@ async def start_handler(event):
             "**👑 MAXCINEMA ADMIN GUIDE**\n\n"
 
             "**1️⃣ MIRROR**\n"
-            "`/mirror name.mp4`\n\n"
+            "`/mirror https://link/movie.mp4 [OptionalName.mp4]`\n"
+            "Or reply to a video: `/mirror Name.mkv`\n\n"
 
             "**2️⃣ ADD VIDEO**\n"
             "Reply `/add` to a video.\n\n"
@@ -4012,15 +4298,8 @@ async def callback_handler(event):
 )
 async def request_handler(event):
 
-    query = (
-        event.text
-        .replace(
-            "/request",
-            "",
-            1
-        )
-        .strip()
-    )
+    raw_cmd = getattr(event, "raw_text", None) or event.text or ""
+    query = re.sub(r"^/request(?:@\w+)?", "", raw_cmd, count=1, flags=re.IGNORECASE).strip()
 
     sender = await event.get_sender()
 
@@ -4068,19 +4347,26 @@ async def request_handler(event):
                     and is_video_message(msg)
                 ):
 
-                    sent_file = (
-                        await bot.send_file(
+                    try:
+                        sent_file = await bot.send_file(
                             event.chat_id,
                             msg.media,
                             caption=msg.text
                         )
-                    )
+                    except FloodWaitError as fw:
+                        await asyncio.sleep(int(getattr(fw, "seconds", 5)) + 1)
+                        sent_file = await bot.send_file(
+                            event.chat_id,
+                            msg.media,
+                            caption=msg.text
+                        )
 
                     sent_messages.append(
                         sent_file
                     )
 
                     found = True
+                    await asyncio.sleep(0.35)
 
             if found:
 
@@ -5080,507 +5366,516 @@ async def post_handler(event):
 # ============================================================
 # CORE MIRROR PROCESSOR
 # ============================================================
+async def _download_with_curl(
+    clean_url,
+    work_dir,
+    resolved_name,
+    headers,
+    status_msg,
+    last_time,
+    expected_total=0
+):
+    """Fallback downloader using curl -L -f -C - (handles hosts that block aiohttp TLS/headers)."""
+    if not shutil.which("curl"):
+        raise RuntimeError("curl is not available for fallback download")
+
+    out_name = resolved_name or infer_filename_from_url(clean_url)
+    local_path = os.path.join(work_dir, out_name)
+
+    cmd = [
+        "curl",
+        "-L",
+        "-f",
+        "-s",
+        "-S",
+        "-C", "-",
+        "--retry", "3",
+        "--retry-delay", "3",
+        "--connect-timeout", "30",
+        "--max-time", "3600",
+        "--max-filesize", str(TELEGRAM_BOT_MAX_UPLOAD_BYTES),
+    ]
+    for k, v in (headers or {}).items():
+        if v:
+            cmd.extend(["-H", f"{k}: {v}"])
+    cmd.extend(["-o", local_path, clean_url])
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    try:
+        while proc.returncode is None:
+            await asyncio.sleep(2)
+            if os.path.exists(local_path):
+                cur_size = os.path.getsize(local_path)
+                if cur_size > TELEGRAM_BOT_MAX_UPLOAD_BYTES:
+                    proc.kill()
+                    raise RuntimeError(
+                        f"Download exceeded Telegram's "
+                        f"`{human_size(TELEGRAM_BOT_MAX_UPLOAD_BYTES)}` bot upload limit."
+                    )
+                await progress_bar(
+                    cur_size,
+                    expected_total,
+                    status_msg,
+                    "⬇️ **Downloading (curl)...**",
+                    last_time,
+                )
+    except asyncio.CancelledError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise
+
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        err_msg = (stderr or b"").decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(f"curl download failed (code {proc.returncode}): {err_msg or 'unknown error'}")
+
+    if not os.path.exists(local_path) or os.path.getsize(local_path) <= 0:
+        raise RuntimeError("curl download produced an empty file")
+
+    return local_path, out_name
+
+
+async def _download_url_to_file(
+    url,
+    work_dir,
+    requested_name,
+    status_msg,
+    last_time,
+    custom_headers=None
+):
+    """Download a remote HTTP(S) video with browser headers, Referer fallback, Range resume, and curl fallback."""
+    clean_url = clean_mirror_url(url)
+    if not clean_url:
+        raise ValueError(f"Invalid video URL: {url}")
+
+    parsed = urlsplit(clean_url)
+    origin_referer = f"{parsed.scheme}://{parsed.netloc}/"
+    user_headers = dict(custom_headers or {})
+    explicit_ref = None
+    for k in list(user_headers.keys()):
+        if k.lower() == "referer":
+            explicit_ref = user_headers.pop(k)
+
+    # Build ordered Referer candidates to try on 403 hotlink protection
+    referer_candidates = []
+    for cand in (explicit_ref, MIRROR_DEFAULT_REFERER or None, origin_referer, None):
+        if cand not in referer_candidates:
+            referer_candidates.append(cand)
+
+    base_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Connection": "keep-alive",
+    }
+    base_headers.update(user_headers)
+
+    timeout = aiohttp.ClientTimeout(
+        total=3600,
+        connect=30,
+        sock_connect=30,
+        sock_read=90,
+    )
+    connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300)
+
+    resolved_name = requested_name
+    local_path = None
+    downloaded = 0
+    total_size = 0
+    last_error = None
+    ref_idx = 0
+    saw_403 = False
+
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        for attempt in range(1, HTTP_DOWNLOAD_MAX_RETRIES + len(referer_candidates) + 1):
+            active_referer = referer_candidates[min(ref_idx, len(referer_candidates) - 1)]
+            req_headers = dict(base_headers)
+            if active_referer:
+                req_headers["Referer"] = active_referer
+            if downloaded > 0:
+                req_headers["Range"] = f"bytes={downloaded}-"
+
+            try:
+                async with session.get(
+                    clean_url,
+                    headers=req_headers,
+                    allow_redirects=True,
+                ) as resp:
+                    if resp.status == 416 and total_size > 0 and downloaded >= total_size:
+                        return local_path, resolved_name
+
+                    if resp.status == 403:
+                        saw_403 = True
+                        if ref_idx + 1 < len(referer_candidates):
+                            ref_idx += 1
+                            continue
+                        break
+
+                    if resp.status not in (200, 206):
+                        if resp.status in (429, 500, 502, 503, 504) and attempt < HTTP_DOWNLOAD_MAX_RETRIES:
+                            await asyncio.sleep(min(15, attempt * 3))
+                            continue
+                        raise RuntimeError(f"Remote server returned HTTP {resp.status}")
+
+                    content_type = (resp.headers.get("Content-Type") or "").lower().split(";", 1)[0].strip()
+                    if (
+                        content_type.startswith("text/")
+                        or content_type.startswith("image/")
+                        or content_type in ("application/pdf", "application/json", "application/xhtml+xml")
+                    ):
+                        raise RuntimeError(
+                            f"URL returned `{content_type}` instead of a video file "
+                            "(link may be expired, need login/cookies, or be behind a bot challenge)."
+                        )
+
+                    if not resolved_name:
+                        resolved_name = infer_filename_from_url(
+                            str(resp.url),
+                            content_disposition=resp.headers.get("Content-Disposition"),
+                            content_type=content_type,
+                        )
+                    else:
+                        resolved_name = ensure_video_extension(
+                            resolved_name,
+                            fallback_url=str(resp.url),
+                            content_type=content_type,
+                        )
+
+                    if not local_path:
+                        local_path = os.path.join(work_dir, resolved_name)
+
+                    # Determine full file size & open mode
+                    if resp.status == 206:
+                        cr = resp.headers.get("Content-Range") or ""
+                        if "/" in cr:
+                            total_str = cr.rsplit("/", 1)[1].strip()
+                            if total_str.isdigit():
+                                total_size = int(total_str)
+                        mode = "ab"
+                    else:
+                        # Server sent full body (200); reset any partial download
+                        downloaded = 0
+                        cl = (resp.headers.get("Content-Length") or "").strip()
+                        total_size = int(cl) if cl.isdigit() else 0
+                        mode = "wb"
+
+                    if total_size > TELEGRAM_BOT_MAX_UPLOAD_BYTES:
+                        raise RuntimeError(
+                            f"File is `{human_size(total_size)}`, which exceeds Telegram's "
+                            f"`{human_size(TELEGRAM_BOT_MAX_UPLOAD_BYTES)}` bot upload limit."
+                        )
+
+                    async with aiofiles.open(local_path, mode) as f:
+                        async for chunk in resp.content.iter_chunked(HTTP_DOWNLOAD_CHUNK_BYTES):
+                            if not chunk:
+                                continue
+                            await f.write(chunk)
+                            downloaded += len(chunk)
+
+                            if downloaded > TELEGRAM_BOT_MAX_UPLOAD_BYTES:
+                                raise RuntimeError(
+                                    f"Download exceeded Telegram's "
+                                    f"`{human_size(TELEGRAM_BOT_MAX_UPLOAD_BYTES)}` bot upload limit."
+                                )
+
+                            await progress_bar(
+                                downloaded,
+                                total_size,
+                                status_msg,
+                                "⬇️ **Downloading...**",
+                                last_time,
+                            )
+
+                    if total_size > 0 and downloaded < total_size:
+                        raise aiohttp.ClientPayloadError(
+                            f"Incomplete download ({downloaded}/{total_size} bytes)"
+                        )
+
+                    return local_path, resolved_name
+
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                last_error = exc
+                if attempt < HTTP_DOWNLOAD_MAX_RETRIES:
+                    backoff = min(15, attempt * 3)
+                    try:
+                        await status_msg.edit(
+                            f"⚠️ **Connection interrupted ({attempt}/{HTTP_DOWNLOAD_MAX_RETRIES})**\n"
+                            f"Resuming in `{backoff}s`... (`{human_size(downloaded)}` saved)"
+                        )
+                    except Exception:
+                        pass
+                    await asyncio.sleep(backoff)
+                    continue
+                break
+
+    # Automatic curl fallback when aiohttp is blocked (403/WAF/TLS) or fails
+    if saw_403 or last_error is not None:
+        curl_headers = dict(base_headers)
+        if explicit_ref:
+            curl_headers["Referer"] = explicit_ref
+        elif MIRROR_DEFAULT_REFERER:
+            curl_headers["Referer"] = MIRROR_DEFAULT_REFERER
+        else:
+            curl_headers["Referer"] = origin_referer
+
+        try:
+            await status_msg.edit("🔄 **Retrying download with curl engine...**")
+        except Exception:
+            pass
+
+        try:
+            return await _download_with_curl(
+                clean_url=clean_url,
+                work_dir=work_dir,
+                resolved_name=resolved_name,
+                headers=curl_headers,
+                status_msg=status_msg,
+                last_time=last_time,
+                expected_total=total_size,
+            )
+        except Exception as curl_exc:
+            if saw_403:
+                raise RuntimeError(
+                    "Remote server returned HTTP 403 (hotlink/Referer protection). "
+                    "Try passing the source site with `ref=https://example.com/` "
+                    f"or pasting the curl command. ({curl_exc})"
+                ) from curl_exc
+            raise RuntimeError(f"Download failed after aiohttp + curl fallback: {curl_exc}") from curl_exc
+
+    raise RuntimeError(f"Download failed: {last_error}")
+
+
 async def process_task(
     event,
     source,
     name,
-    thumb_path
+    thumb_path,
+    cleanup_batch_thumb=False,
+    custom_headers=None
 ):
+    work_dir = tempfile.mkdtemp(prefix="memo_mirror_")
+    display_name = sanitize_filename(name) if name else None
 
-    name = sanitize_filename(
-        name
-    )
-
-    if not is_video_filename(
-        name
-    ):
-
+    if display_name and not is_video_filename(display_name):
+        shutil.rmtree(work_dir, ignore_errors=True)
         await event.reply(
-            f"❌ Rejected `{name}`\n\n"
-            "Only supported video formats "
-            "can be mirrored."
+            f"❌ Rejected `{display_name}`\n\n"
+            "Only supported video formats can be mirrored."
         )
-
         return False
 
-    status_msg = await event.reply(
-        f"⏳ **Initializing:** `{name}`..."
-    )
+    label = display_name or (infer_filename_from_url(source) if isinstance(source, str) else "video.mp4")
+    status_msg = await event.reply(f"⏳ **Initializing:** `{label}`...")
 
     last_time = [0]
-
     current_thumb = thumb_path
+    local_file_path = None
 
     try:
-
         # ----------------------------------------------------
         # URL SOURCE
         # ----------------------------------------------------
-        if isinstance(
-            source,
-            str
-        ):
-
-            await status_msg.edit(
-                "🚀 **Downloading video URL...**"
+        if isinstance(source, str):
+            await status_msg.edit(f"🚀 **Downloading video URL:** `{label}`")
+            local_file_path, display_name = await _download_url_to_file(
+                url=source,
+                work_dir=work_dir,
+                requested_name=display_name,
+                status_msg=status_msg,
+                last_time=last_time,
+                custom_headers=custom_headers,
             )
 
-            headers = {
-                "User-Agent":
-                "Mozilla/5.0"
-            }
-
-            timeout = aiohttp.ClientTimeout(
-                total=3600
-            )
-
-            async with aiohttp.ClientSession(
-                timeout=timeout
-            ) as session:
-
-                async with session.get(
-                    source,
-                    headers=headers,
-                    allow_redirects=True
-                ) as resp:
-
-                    if resp.status != 200:
-
-                        await status_msg.edit(
-                            f"❌ Server returned "
-                            f"`{resp.status}`"
-                        )
-
-                        return False
-
-                    content_type = (
-                        resp.headers.get(
-                            "Content-Type",
-                            ""
-                        ).lower()
-                    )
-
-                    # If the server explicitly says
-                    # image/pdf/text, reject it.
-                    if (
-                        content_type.startswith(
-                            "image/"
-                        )
-                        or
-                        content_type.startswith(
-                            "text/"
-                        )
-                        or
-                        "application/pdf"
-                        in content_type
-                    ):
-
-                        await status_msg.edit(
-                            "❌ URL is not a video."
-                        )
-
-                        return False
-
-                    total = int(
-                        resp.headers.get(
-                            "content-length",
-                            0
-                        )
-                    )
-
-                    current = 0
-
-                    async with aiofiles.open(
-                        name,
-                        "wb"
-                    ) as f:
-
-                        async for chunk in (
-                            resp.content.iter_chunked(
-                                10 * 1024 * 1024
-                            )
-                        ):
-
-                            await f.write(
-                                chunk
-                            )
-
-                            current += len(
-                                chunk
-                            )
-
-                            await progress_bar(
-                                current,
-                                total,
-                                status_msg,
-                                "⬇️ **Downloading...**",
-                                last_time
-                            )
-
-            if not os.path.exists(
-                name
-            ):
-
-                await status_msg.edit(
-                    "❌ Download produced no file."
-                )
-
+            if not local_file_path or not os.path.exists(local_file_path):
+                await status_msg.edit("❌ Download produced no file.")
                 return False
 
-            if os.path.getsize(
-                name
-            ) <= 0:
-
-                await status_msg.edit(
-                    "❌ Downloaded file is empty."
-                )
-
+            if os.path.getsize(local_file_path) <= 0:
+                await status_msg.edit("❌ Downloaded file is empty.")
                 return False
 
         # ----------------------------------------------------
         # TELEGRAM SOURCE
         # ----------------------------------------------------
         else:
-
-            if not is_video_message(
-                source
-            ):
-
-                await status_msg.edit(
-                    "❌ Telegram source is not "
-                    "a supported video."
-                )
-
+            if not is_video_message(source):
+                await status_msg.edit("❌ Telegram source is not a supported video.")
                 return False
 
-            await status_msg.edit(
-                "📥 **Downloading video "
-                "from Telegram...**"
-            )
+            if not display_name:
+                display_name = sanitize_filename(get_message_filename_or_fallback(source))
+            local_file_path = os.path.join(work_dir, display_name)
 
-            async def dl_callback(
-                current,
-                total
-            ):
+            await status_msg.edit(f"📥 **Downloading from Telegram:** `{display_name}`")
 
+            async def dl_callback(current, total):
                 await progress_bar(
                     current,
                     total,
                     status_msg,
                     "📥 **Downloading...**",
-                    last_time
+                    last_time,
                 )
 
             success = await smart_download(
                 bot,
                 source,
-                name,
-                dl_callback
+                local_file_path,
+                dl_callback,
             )
 
             if not success:
-
-                await status_msg.edit(
-                    "❌ Telegram video "
-                    "download failed."
-                )
-
+                await status_msg.edit("❌ Telegram video download failed.")
                 return False
 
         # ----------------------------------------------------
-        # GENERATE THUMBNAIL
+        # PROBE VIDEO METADATA & GENERATE THUMBNAIL
         # ----------------------------------------------------
+        duration, width, height = await probe_video_metadata(local_file_path)
+
         if not current_thumb:
-
-            generated_thumb = (
-                f"{name}_thumb.jpg"
-            )
-
+            generated_thumb = os.path.join(work_dir, "thumb.jpg")
+            seek_time = "00:00:05" if (duration == 0 or duration > 6) else "00:00:01"
             cmd = [
                 "ffmpeg",
                 "-hide_banner",
                 "-loglevel",
                 "error",
                 "-ss",
-                "00:00:05",
+                seek_time,
                 "-i",
-                name,
+                local_file_path,
                 "-frames:v",
                 "1",
                 "-y",
-                generated_thumb
+                generated_thumb,
             ]
 
-            process = (
-                await asyncio.create_subprocess_exec(
+            try:
+                process = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL
+                    stderr=asyncio.subprocess.DEVNULL,
                 )
-            )
-
-            try:
-
-                await asyncio.wait_for(
-                    process.wait(),
-                    timeout=30
-                )
-
-            except asyncio.TimeoutError:
-
                 try:
-                    process.kill()
-                except Exception:
-                    pass
+                    await asyncio.wait_for(process.wait(), timeout=30)
+                except asyncio.TimeoutError:
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
 
-            if os.path.exists(
-                generated_thumb
-            ):
-
-                current_thumb = (
-                    generated_thumb
-                )
+            if os.path.exists(generated_thumb) and os.path.getsize(generated_thumb) > 0:
+                current_thumb = generated_thumb
 
         # ----------------------------------------------------
         # UPLOAD TO PRIVATE VAULT
         # ----------------------------------------------------
-        await status_msg.edit(
-            "⚡ **Uploading video to Vault...**"
-        )
+        await status_msg.edit(f"⚡ **Uploading to Vault:** `{display_name}`")
 
         last_time = [0]
 
-        async def up_callback(
-            current,
-            total
-        ):
-
+        async def up_callback(current, total):
             await progress_bar(
                 current,
                 total,
                 status_msg,
                 "☁️ **Uploading to Vault...**",
-                last_time
+                last_time,
             )
 
-        try:
-
-            vault_msg = await bot.send_file(
-                DB_CHANNEL_ID,
-                file=name,
-                caption=f"🔒 {name}",
-                thumb=current_thumb,
-                supports_streaming=True,
-                progress_callback=up_callback
-            )
-
-        except Exception as e:
-
-            await status_msg.edit(
-                f"❌ Vault upload failed:\n`{e}`"
-            )
-
-            return False
-
-        if not is_video_message(
-            vault_msg
-        ):
-
-            try:
-                await vault_msg.delete()
-            except Exception:
-                pass
-
-            await status_msg.edit(
-                "❌ Uploaded item was not "
-                "recognized as a video."
-            )
-
-            return False
-
-        add_vault_item(
-            vault_msg.id,
-            name
-        )
-
-        # ----------------------------------------------------
-        # OPTIONAL DOOD UPLOAD
-        # ----------------------------------------------------
-        dood_link = None
-
-        if DOOD_KEY:
-
-            await status_msg.edit(
-                "⚡ **Uploading to Doodstream...**"
-            )
-
-            try:
-
-                async with aiohttp.ClientSession() as session:
-
-                    api_url = (
-                        "https://doodapi.co/api/"
-                        "upload/server"
-                    )
-
-                    async with session.get(
-                        api_url,
-                        params={
-                            "key": DOOD_KEY
-                        }
-                    ) as response:
-
-                        data = await response.json()
-
-                    if data.get(
-                        "status"
-                    ) == 200:
-
-                        upload_url = (
-                            data.get(
-                                "result"
-                            )
-                        )
-
-                        if upload_url:
-
-                            form = aiohttp.FormData()
-
-                            with open(
-                                name,
-                                "rb"
-                            ) as file_handle:
-
-                                form.add_field(
-                                    "api_key",
-                                    DOOD_KEY
-                                )
-
-                                form.add_field(
-                                    "file",
-                                    file_handle,
-                                    filename=name
-                                )
-
-                                async with session.post(
-                                    upload_url,
-                                    data=form,
-                                    timeout=7200
-                                ) as response:
-
-                                    dood_data = (
-                                        await response.json()
-                                    )
-
-                            if (
-                                dood_data.get(
-                                    "status"
-                                )
-                                == 200
-                            ):
-
-                                result = (
-                                    dood_data.get(
-                                        "result",
-                                        []
-                                    )
-                                )
-
-                                if result:
-
-                                    raw_link = (
-                                        result[0].get(
-                                            "download_url"
-                                        )
-                                    )
-
-                                    dood_link = (
-                                        fix_dood_link(
-                                            raw_link
-                                        )
-                                    )
-
-            except Exception as e:
-
-                print(
-                    f"Dood upload failed: {e}"
+        attributes = [types.DocumentAttributeFilename(file_name=display_name)]
+        if duration > 0 or (width > 0 and height > 0):
+            attributes.append(
+                types.DocumentAttributeVideo(
+                    duration=duration,
+                    w=width,
+                    h=height,
+                    supports_streaming=True,
                 )
+            )
+
+        vault_msg = None
+        for up_attempt in range(1, 4):
+            try:
+                vault_msg = await bot.send_file(
+                    DB_CHANNEL_ID,
+                    file=local_file_path,
+                    caption=f"🔒 {display_name}",
+                    thumb=current_thumb,
+                    supports_streaming=True,
+                    attributes=attributes,
+                    part_size_kb=512,
+                    progress_callback=up_callback,
+                )
+                break
+            except FloodWaitError as fw:
+                wait_s = int(getattr(fw, "seconds", 10)) + 2
+                try:
+                    await status_msg.edit(f"⏳ **Telegram rate limit — retrying upload in `{wait_s}s`...**")
+                except Exception:
+                    pass
+                await asyncio.sleep(wait_s)
+            except Exception as e:
+                if up_attempt >= 3:
+                    await status_msg.edit(f"❌ Vault upload failed:\n`{e}`")
+                    return False
+                await asyncio.sleep(up_attempt * 3)
+
+        if not vault_msg or not is_video_message(vault_msg):
+            if vault_msg:
+                try:
+                    await vault_msg.delete()
+                except Exception:
+                    pass
+            await status_msg.edit("❌ Uploaded item was not recognized as a video.")
+            return False
+
+        add_vault_item(vault_msg.id, display_name)
 
         # ----------------------------------------------------
         # FINAL
         # ----------------------------------------------------
-        stream_url = (
-            f"{BASE_URL}/stream/"
-            f"{vault_msg.id}"
-            if BASE_URL
-            else "N/A"
-        )
+        file_size_str = human_size(os.path.getsize(local_file_path))
+        stream_url = f"{BASE_URL}/stream/{vault_msg.id}" if BASE_URL else "N/A"
 
         final_msg = (
             "✅ **Mirror Complete!**\n\n"
-            f"📂 **Vault ID:** "
-            f"`{vault_msg.id}`\n"
-            f"🎬 **File:** `{name}`\n"
-            f"📦 **Size:** "
-            f"`{human_size(os.path.getsize(name))}`\n"
+            f"📂 **Vault ID:** `{vault_msg.id}`\n"
+            f"🎬 **File:** `{display_name}`\n"
+            f"📦 **Size:** `{file_size_str}`\n"
             f"🌐 **Stream:** {stream_url}\n"
+            "\n👇 Reply with Photo + `/post` to publish."
         )
 
-        if dood_link:
-
-            final_msg += (
-                f"🔗 **Dood:** {dood_link}\n"
-            )
-
-        final_msg += (
-            "\n👇 Reply with Photo + `/post` "
-            "to publish."
-        )
-
-        await status_msg.edit(
-            final_msg
-        )
-
+        await status_msg.edit(final_msg)
         return True
 
     except Exception as e:
-
         try:
-
-            await status_msg.edit(
-                f"❌ Error:\n`{e}`"
-            )
-
+            await status_msg.edit(f"❌ Error:\n`{e}`")
         except Exception:
             pass
-
         return False
 
     finally:
-
-        if os.path.exists(
-            name
-        ):
-
+        shutil.rmtree(work_dir, ignore_errors=True)
+        if cleanup_batch_thumb and thumb_path and os.path.exists(thumb_path):
             try:
-                os.remove(
-                    name
-                )
-            except Exception:
-                pass
-
-        if (
-            current_thumb
-            and current_thumb != thumb_path
-            and os.path.exists(
-                current_thumb
-            )
-        ):
-
-            try:
-                os.remove(
-                    current_thumb
-                )
+                os.remove(thumb_path)
             except Exception:
                 pass
 
@@ -5588,55 +5883,43 @@ async def process_task(
 # ============================================================
 # QUEUE WORKER
 # ============================================================
-async def worker(
-    worker_id=1
-):
+async def worker(worker_id=1):
 
-    print(
-        f"👷 Queue Worker {worker_id} Started"
-    )
+    print(f"👷 Queue Worker {worker_id} Started")
 
     while True:
 
-        task_data = (
-            await WORK_QUEUE.get()
-        )
+        task_data = await WORK_QUEUE.get()
 
-        event, source, name, thumb_path = (
-            task_data
-        )
+        custom_headers = None
+        if len(task_data) == 6:
+            event, source, name, thumb_path, cleanup_batch_thumb, custom_headers = task_data
+        elif len(task_data) == 5:
+            event, source, name, thumb_path, cleanup_batch_thumb = task_data
+        else:
+            event, source, name, thumb_path = task_data
+            cleanup_batch_thumb = False
 
         try:
-
             await process_task(
                 event,
                 source,
                 name,
-                thumb_path
+                thumb_path,
+                cleanup_batch_thumb=cleanup_batch_thumb,
+                custom_headers=custom_headers,
             )
 
         except Exception as e:
-
-            print(
-                f"Worker {worker_id} failed: {e}"
-            )
-
+            print(f"Worker {worker_id} failed: {e}")
             try:
-
-                await event.reply(
-                    f"❌ Task failed:\n`{e}`"
-                )
-
+                await event.reply(f"❌ Task failed:\n`{e}`")
             except Exception:
                 pass
 
         finally:
-
             WORK_QUEUE.task_done()
-
-            await asyncio.sleep(
-                2
-            )
+            await asyncio.sleep(2)
 
 
 # ============================================================
@@ -5651,11 +5934,7 @@ async def handler(event):
 
     sender = await event.get_sender()
 
-    if (
-        not AUTH_USERS
-        or sender.id not in AUTH_USERS
-    ):
-
+    if not AUTH_USERS or not sender or sender.id not in AUTH_USERS:
         return
 
     reply = await event.get_reply_message()
@@ -5670,129 +5949,70 @@ async def handler(event):
         )
     )
 
+    raw_text = getattr(event, "raw_text", None) or event.text or ""
     tasks = []
+    custom_headers = {}
 
     # --------------------------------------------------------
     # Reply to Telegram video
     # --------------------------------------------------------
-    if (
-        reply
-        and is_video_message(reply)
-    ):
+    if reply and is_video_message(reply):
 
-        parts = event.text.split(
-            " ",
-            1
-        )
-
+        parts = raw_text.split(None, 1)
         requested_name = (
             parts[1].strip()
             if len(parts) > 1
-            else get_message_filename_or_fallback(
-                reply
-            )
+            else get_message_filename_or_fallback(reply)
         )
+        requested_name = sanitize_filename(requested_name)
 
-        requested_name = sanitize_filename(
-            requested_name
-        )
+        if not is_video_filename(requested_name):
+            original_name = get_message_filename_or_fallback(reply)
+            orig_ext = get_extension(original_name)
+            if orig_ext in VIDEO_EXTENSIONS:
+                requested_name = sanitize_filename(f"{requested_name}{orig_ext}")
+            elif is_video_filename(original_name):
+                requested_name = original_name
 
-        if not is_video_filename(
-            requested_name
-        ):
-
-            # If user did not explicitly provide
-            # an extension, use Telegram's extension.
-            original_name = (
-                get_message_filename_or_fallback(
-                    reply
-                )
-            )
-
-            if is_video_filename(
-                original_name
-            ):
-
-                requested_name = (
-                    original_name
-                )
-
-        if not is_video_filename(
-            requested_name
-        ):
-
+        if not is_video_filename(requested_name):
+            if batch_thumb and os.path.exists(batch_thumb):
+                try:
+                    os.remove(batch_thumb)
+                except Exception:
+                    pass
             return await event.reply(
-                "❌ Please provide a valid "
-                "video filename.\n\n"
+                "❌ Please provide a valid video filename.\n\n"
                 "Example:\n"
                 "`/mirror Movie.mkv`"
             )
 
-        tasks.append(
-            (
-                reply,
-                requested_name
-            )
-        )
+        tasks.append((reply, requested_name))
 
     # --------------------------------------------------------
-    # URL pairs
-    #
-    # /mirror url1 name1.mp4 url2 name2.mkv
+    # URLs (supports single URL, URL + name, ref=..., or pasted curl command)
     # --------------------------------------------------------
     else:
+        entity_urls = []
+        for ent in (getattr(event.message, "entities", None) or []):
+            if isinstance(ent, types.MessageEntityTextUrl) and getattr(ent, "url", None):
+                entity_urls.append(ent.url)
 
-        parts = event.text.split()
-
-        if (
-            len(parts) > 1
-            and (
-                len(parts[1:])
-                % 2 != 0
-            )
-        ):
-
-            return await event.reply(
-                "❌ Each URL must have "
-                "a filename.\n\n"
-                "Example:\n"
-                "`/mirror URL1 Movie.mp4`"
-            )
-
-        for i in range(
-            1,
-            len(parts),
-            2
-        ):
-
-            if i + 1 >= len(parts):
-                break
-
-            source = parts[i]
-            name = sanitize_filename(
-                parts[i + 1]
-            )
-
-            if not is_video_filename(
-                name
-            ):
-
-                continue
-
-            tasks.append(
-                (
-                    source,
-                    name
-                )
-            )
+        tasks, custom_headers = parse_mirror_command(raw_text, entity_urls=entity_urls)
 
     if not tasks:
-
+        if batch_thumb and os.path.exists(batch_thumb):
+            try:
+                os.remove(batch_thumb)
+            except Exception:
+                pass
         return await event.reply(
-            "❌ No valid videos found.\n\n"
+            "❌ No valid video URLs found.\n\n"
             "Usage:\n"
-            "`/mirror link1 movie.mp4`\n\n"
-            "Or reply to a video:\n"
+            "`/mirror https://example.com/movie.mp4`\n"
+            "`/mirror https://example.com/movie.mp4 MyMovie.mp4`\n"
+            "`/mirror https://example.com/movie.mp4 MyMovie.mp4 ref=https://site.com/`\n"
+            "Or paste a `curl` command after `/mirror`!\n\n"
+            "Or reply to a Telegram video:\n"
             "`/mirror Movie.mkv`\n\n"
             "Supported:\n"
             "MP4 • MKV • AVI • MOV • WEBM • "
@@ -5800,10 +6020,7 @@ async def handler(event):
             "FLV • WMV • OGV"
         )
 
-    position = (
-        WORK_QUEUE.qsize()
-        + 1
-    )
+    position = WORK_QUEUE.qsize() + 1
 
     await event.reply(
         f"📥 **Added to Queue**\n"
@@ -5811,14 +6028,16 @@ async def handler(event):
         f"📍 Position: `{position}`"
     )
 
-    for source, name in tasks:
-
+    last_idx = len(tasks) - 1
+    for idx, (source, name) in enumerate(tasks):
         await WORK_QUEUE.put(
             (
                 event,
                 source,
                 name,
-                batch_thumb
+                batch_thumb,
+                idx == last_idx,
+                custom_headers,
             )
         )
 

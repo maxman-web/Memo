@@ -15,7 +15,7 @@ COPY --chown=user . $HOME/app
 # 4. Install FFMPEG (As Root, then switch back)
 USER root
 RUN apt-get update && \
-    apt-get install -y ffmpeg && \
+    apt-get install -y ffmpeg curl && \
     rm -rf /var/lib/apt/lists/*
 USER user
 
