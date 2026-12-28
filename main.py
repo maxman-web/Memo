@@ -1,6 +1,7 @@
 import os
 import time
 import json
+import shlex
 import shutil
 import tempfile
 import asyncio
@@ -44,6 +45,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 WEBSITE_HOME = os.environ.get("WEBSITE_HOME", "").strip()
 CHANNEL_LINK = os.environ.get("CHANNEL_LINK", "").strip()
 BASE_URL = os.environ.get("BASE_URL", "").strip().rstrip("/")
+MIRROR_DEFAULT_REFERER = os.environ.get("MIRROR_DEFAULT_REFERER", "").strip()
 
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
@@ -2434,48 +2436,159 @@ def ensure_video_extension(requested_name, fallback_url=None, content_type=None)
     return sanitize_filename(f"{cleaned}{ext}")
 
 
-def parse_mirror_text(raw_text, entity_urls=None):
-    """Parse /mirror arguments into a list of (clean_url, filename_or_None) tuples.
+_REF_FLAG_RE = re.compile(r"^(?:ref|referer)=(.+)$", re.IGNORECASE)
+
+
+def _parse_curl_mirror(body):
+    """Parse a pasted `curl` or `!curl` command into ([(url, name)], headers_dict)."""
+    normalized = re.sub(r"\\\s*\r?\n", " ", body).strip()
+    if normalized.startswith("!"):
+        normalized = normalized[1:].strip()
+
+    try:
+        tokens = shlex.split(normalized)
+    except ValueError:
+        tokens = normalized.split()
+
+    if not tokens or tokens[0].lower() != "curl":
+        return [], {}
+
+    headers = {}
+    output_name = None
+    found_urls = []
+
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-H", "--header") and i + 1 < len(tokens):
+            hdr = tokens[i + 1]
+            if ":" in hdr:
+                k, v = hdr.split(":", 1)
+                headers[k.strip()] = v.strip()
+            i += 2
+            continue
+        if tok in ("-A", "--user-agent") and i + 1 < len(tokens):
+            headers["User-Agent"] = tokens[i + 1].strip()
+            i += 2
+            continue
+        if tok in ("-e", "--referer") and i + 1 < len(tokens):
+            headers["Referer"] = tokens[i + 1].strip()
+            i += 2
+            continue
+        if tok in ("-b", "--cookie") and i + 1 < len(tokens):
+            headers["Cookie"] = tokens[i + 1].strip()
+            i += 2
+            continue
+        if tok in ("-o", "--output") and i + 1 < len(tokens):
+            out_raw = os.path.basename(tokens[i + 1].replace("\\", "/").strip())
+            if out_raw:
+                output_name = out_raw
+            i += 2
+            continue
+        if tok.startswith("-"):
+            # Skip flags that take no value (-L, -f, -s, -S, -k, etc.)
+            i += 1
+            continue
+
+        cu = clean_mirror_url(tok)
+        if cu:
+            found_urls.append(cu)
+        i += 1
+
+    tasks = []
+    for idx, url in enumerate(found_urls):
+        name = None
+        if idx == 0 and output_name:
+            name = ensure_video_extension(output_name, fallback_url=url)
+        tasks.append((url, name))
+
+    return tasks, headers
+
+
+def parse_mirror_command(raw_text, entity_urls=None):
+    """Parse /mirror arguments into (tasks, custom_headers).
 
     Supports:
       - /mirror https://example.com/movie.mp4
       - /mirror https://example.com/movie.mp4 MyMovie.mp4
-      - /mirror https://example.com/movie.mp4 Avengers Doomsday 2026.mp4
-      - /mirror url1 name1.mp4 url2 name2.mkv
+      - /mirror https://example.com/movie.mp4 MyMovie.mp4 ref=https://scenepacks.com/
+      - /mirror !curl -L -f -H "Referer: https://scenepacks.com/" -o "Movie.mp4" "https://..."
       - Multi-line lists of `url [optional name]`
     """
     text = (raw_text or "").strip()
     body = re.sub(r"^/mirror(?:@\w+)?", "", text, count=1, flags=re.IGNORECASE).strip()
+    custom_headers = {}
 
-    tasks = []
     if not body and entity_urls:
+        tasks = []
         for u in entity_urls:
             cu = clean_mirror_url(u)
             if cu:
                 tasks.append((cu, None))
-        return tasks
+        return tasks, custom_headers
 
     if not body:
-        return tasks
+        return [], custom_headers
+
+    # Detect pasted curl / !curl command
+    if re.match(r"^!?\s*curl\b", body, re.IGNORECASE):
+        curl_tasks, curl_headers = _parse_curl_mirror(body)
+        if curl_tasks:
+            return curl_tasks, curl_headers
 
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
 
-    # Multi-line mode: each line has `url [optional filename with spaces]`
+    # Extract any standalone `ref=...` / `referer=...` lines
+    filtered_lines = []
+    for line in lines:
+        m_ref = _REF_FLAG_RE.match(line)
+        if m_ref:
+            ref_url = clean_mirror_url(m_ref.group(1))
+            if ref_url:
+                custom_headers["Referer"] = ref_url
+            continue
+        filtered_lines.append(line)
+
+    lines = filtered_lines
+    tasks = []
+
+    # Multi-line mode: each line has `url [optional filename] [optional ref=...]`
     if len(lines) > 1:
         for line in lines:
-            tokens = line.split(None, 1)
-            url = clean_mirror_url(tokens[0])
+            parts = line.split()
+            clean_parts = []
+            for p in parts:
+                m_ref = _REF_FLAG_RE.match(p)
+                if m_ref:
+                    ref_url = clean_mirror_url(m_ref.group(1))
+                    if ref_url:
+                        custom_headers["Referer"] = ref_url
+                else:
+                    clean_parts.append(p)
+            if not clean_parts:
+                continue
+            url = clean_mirror_url(clean_parts[0])
             if not url:
                 continue
-            custom_name = tokens[1].strip() if len(tokens) > 1 else None
+            custom_name = " ".join(clean_parts[1:]).strip() if len(clean_parts) > 1 else None
             if custom_name:
                 custom_name = ensure_video_extension(custom_name, fallback_url=url)
             tasks.append((url, custom_name))
         if tasks:
-            return tasks
+            return tasks, custom_headers
 
-    # Single-line mode: find all URLs and pair each URL with the text following it
-    tokens = body.split()
+    # Single-line mode: strip inline `ref=...` / `referer=...` tokens first
+    raw_tokens = " ".join(lines).split()
+    tokens = []
+    for tok in raw_tokens:
+        m_ref = _REF_FLAG_RE.match(tok)
+        if m_ref:
+            ref_url = clean_mirror_url(m_ref.group(1))
+            if ref_url:
+                custom_headers["Referer"] = ref_url
+        else:
+            tokens.append(tok)
+
     url_positions = []
     for idx, tok in enumerate(tokens):
         cu = clean_mirror_url(tok)
@@ -2483,12 +2596,11 @@ def parse_mirror_text(raw_text, entity_urls=None):
             url_positions.append((idx, cu))
 
     if not url_positions and entity_urls:
-        # User sent a hyperlinked label like `/mirror [Download](https://...) Name.mp4`
         for u in entity_urls:
             cu = clean_mirror_url(u)
             if cu:
                 tasks.append((cu, None))
-        return tasks
+        return tasks, custom_headers
 
     for pos_idx, (tok_idx, cu) in enumerate(url_positions):
         next_url_idx = url_positions[pos_idx + 1][0] if pos_idx + 1 < len(url_positions) else len(tokens)
@@ -2498,6 +2610,12 @@ def parse_mirror_text(raw_text, entity_urls=None):
             custom_name = ensure_video_extension(custom_name, fallback_url=cu)
         tasks.append((cu, custom_name))
 
+    return tasks, custom_headers
+
+
+def parse_mirror_text(raw_text, entity_urls=None):
+    """Backward-compatible wrapper returning only the parsed (url, name) task list."""
+    tasks, _ = parse_mirror_command(raw_text, entity_urls=entity_urls)
     return tasks
 
 
@@ -5248,20 +5366,109 @@ async def post_handler(event):
 # ============================================================
 # CORE MIRROR PROCESSOR
 # ============================================================
+async def _download_with_curl(
+    clean_url,
+    work_dir,
+    resolved_name,
+    headers,
+    status_msg,
+    last_time,
+    expected_total=0
+):
+    """Fallback downloader using curl -L -f -C - (handles hosts that block aiohttp TLS/headers)."""
+    if not shutil.which("curl"):
+        raise RuntimeError("curl is not available for fallback download")
+
+    out_name = resolved_name or infer_filename_from_url(clean_url)
+    local_path = os.path.join(work_dir, out_name)
+
+    cmd = [
+        "curl",
+        "-L",
+        "-f",
+        "-s",
+        "-S",
+        "-C", "-",
+        "--retry", "3",
+        "--retry-delay", "3",
+        "--connect-timeout", "30",
+        "--max-time", "3600",
+        "--max-filesize", str(TELEGRAM_BOT_MAX_UPLOAD_BYTES),
+    ]
+    for k, v in (headers or {}).items():
+        if v:
+            cmd.extend(["-H", f"{k}: {v}"])
+    cmd.extend(["-o", local_path, clean_url])
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    try:
+        while proc.returncode is None:
+            await asyncio.sleep(2)
+            if os.path.exists(local_path):
+                cur_size = os.path.getsize(local_path)
+                if cur_size > TELEGRAM_BOT_MAX_UPLOAD_BYTES:
+                    proc.kill()
+                    raise RuntimeError(
+                        f"Download exceeded Telegram's "
+                        f"`{human_size(TELEGRAM_BOT_MAX_UPLOAD_BYTES)}` bot upload limit."
+                    )
+                await progress_bar(
+                    cur_size,
+                    expected_total,
+                    status_msg,
+                    "⬇️ **Downloading (curl)...**",
+                    last_time,
+                )
+    except asyncio.CancelledError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise
+
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        err_msg = (stderr or b"").decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(f"curl download failed (code {proc.returncode}): {err_msg or 'unknown error'}")
+
+    if not os.path.exists(local_path) or os.path.getsize(local_path) <= 0:
+        raise RuntimeError("curl download produced an empty file")
+
+    return local_path, out_name
+
+
 async def _download_url_to_file(
     url,
     work_dir,
     requested_name,
     status_msg,
-    last_time
+    last_time,
+    custom_headers=None
 ):
-    """Download a remote HTTP(S) video with browser headers, Range resume, and retries."""
+    """Download a remote HTTP(S) video with browser headers, Referer fallback, Range resume, and curl fallback."""
     clean_url = clean_mirror_url(url)
     if not clean_url:
         raise ValueError(f"Invalid video URL: {url}")
 
     parsed = urlsplit(clean_url)
     origin_referer = f"{parsed.scheme}://{parsed.netloc}/"
+    user_headers = dict(custom_headers or {})
+    explicit_ref = None
+    for k in list(user_headers.keys()):
+        if k.lower() == "referer":
+            explicit_ref = user_headers.pop(k)
+
+    # Build ordered Referer candidates to try on 403 hotlink protection
+    referer_candidates = []
+    for cand in (explicit_ref, MIRROR_DEFAULT_REFERER or None, origin_referer, None):
+        if cand not in referer_candidates:
+            referer_candidates.append(cand)
+
     base_headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -5270,9 +5477,9 @@ async def _download_url_to_file(
         ),
         "Accept": "*/*",
         "Accept-Language": "en-US,en;q=0.9",
-        "Referer": origin_referer,
         "Connection": "keep-alive",
     }
+    base_headers.update(user_headers)
 
     timeout = aiohttp.ClientTimeout(
         total=3600,
@@ -5287,10 +5494,15 @@ async def _download_url_to_file(
     downloaded = 0
     total_size = 0
     last_error = None
+    ref_idx = 0
+    saw_403 = False
 
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-        for attempt in range(1, HTTP_DOWNLOAD_MAX_RETRIES + 1):
+        for attempt in range(1, HTTP_DOWNLOAD_MAX_RETRIES + len(referer_candidates) + 1):
+            active_referer = referer_candidates[min(ref_idx, len(referer_candidates) - 1)]
             req_headers = dict(base_headers)
+            if active_referer:
+                req_headers["Referer"] = active_referer
             if downloaded > 0:
                 req_headers["Range"] = f"bytes={downloaded}-"
 
@@ -5302,6 +5514,13 @@ async def _download_url_to_file(
                 ) as resp:
                     if resp.status == 416 and total_size > 0 and downloaded >= total_size:
                         return local_path, resolved_name
+
+                    if resp.status == 403:
+                        saw_403 = True
+                        if ref_idx + 1 < len(referer_candidates):
+                            ref_idx += 1
+                            continue
+                        break
 
                     if resp.status not in (200, 206):
                         if resp.status in (429, 500, 502, 503, 504) and attempt < HTTP_DOWNLOAD_MAX_RETRIES:
@@ -5398,7 +5617,41 @@ async def _download_url_to_file(
                         pass
                     await asyncio.sleep(backoff)
                     continue
-                raise RuntimeError(f"Download failed after {HTTP_DOWNLOAD_MAX_RETRIES} attempts: {exc}") from exc
+                break
+
+    # Automatic curl fallback when aiohttp is blocked (403/WAF/TLS) or fails
+    if saw_403 or last_error is not None:
+        curl_headers = dict(base_headers)
+        if explicit_ref:
+            curl_headers["Referer"] = explicit_ref
+        elif MIRROR_DEFAULT_REFERER:
+            curl_headers["Referer"] = MIRROR_DEFAULT_REFERER
+        else:
+            curl_headers["Referer"] = origin_referer
+
+        try:
+            await status_msg.edit("🔄 **Retrying download with curl engine...**")
+        except Exception:
+            pass
+
+        try:
+            return await _download_with_curl(
+                clean_url=clean_url,
+                work_dir=work_dir,
+                resolved_name=resolved_name,
+                headers=curl_headers,
+                status_msg=status_msg,
+                last_time=last_time,
+                expected_total=total_size,
+            )
+        except Exception as curl_exc:
+            if saw_403:
+                raise RuntimeError(
+                    "Remote server returned HTTP 403 (hotlink/Referer protection). "
+                    "Try passing the source site with `ref=https://example.com/` "
+                    f"or pasting the curl command. ({curl_exc})"
+                ) from curl_exc
+            raise RuntimeError(f"Download failed after aiohttp + curl fallback: {curl_exc}") from curl_exc
 
     raise RuntimeError(f"Download failed: {last_error}")
 
@@ -5408,7 +5661,8 @@ async def process_task(
     source,
     name,
     thumb_path,
-    cleanup_batch_thumb=False
+    cleanup_batch_thumb=False,
+    custom_headers=None
 ):
     work_dir = tempfile.mkdtemp(prefix="memo_mirror_")
     display_name = sanitize_filename(name) if name else None
@@ -5440,6 +5694,7 @@ async def process_task(
                 requested_name=display_name,
                 status_msg=status_msg,
                 last_time=last_time,
+                custom_headers=custom_headers,
             )
 
             if not local_file_path or not os.path.exists(local_file_path):
@@ -5636,7 +5891,10 @@ async def worker(worker_id=1):
 
         task_data = await WORK_QUEUE.get()
 
-        if len(task_data) == 5:
+        custom_headers = None
+        if len(task_data) == 6:
+            event, source, name, thumb_path, cleanup_batch_thumb, custom_headers = task_data
+        elif len(task_data) == 5:
             event, source, name, thumb_path, cleanup_batch_thumb = task_data
         else:
             event, source, name, thumb_path = task_data
@@ -5649,6 +5907,7 @@ async def worker(worker_id=1):
                 name,
                 thumb_path,
                 cleanup_batch_thumb=cleanup_batch_thumb,
+                custom_headers=custom_headers,
             )
 
         except Exception as e:
@@ -5692,6 +5951,7 @@ async def handler(event):
 
     raw_text = getattr(event, "raw_text", None) or event.text or ""
     tasks = []
+    custom_headers = {}
 
     # --------------------------------------------------------
     # Reply to Telegram video
@@ -5729,7 +5989,7 @@ async def handler(event):
         tasks.append((reply, requested_name))
 
     # --------------------------------------------------------
-    # URLs (supports single URL, URL + custom filename, or multiple URLs)
+    # URLs (supports single URL, URL + name, ref=..., or pasted curl command)
     # --------------------------------------------------------
     else:
         entity_urls = []
@@ -5737,7 +5997,7 @@ async def handler(event):
             if isinstance(ent, types.MessageEntityTextUrl) and getattr(ent, "url", None):
                 entity_urls.append(ent.url)
 
-        tasks = parse_mirror_text(raw_text, entity_urls=entity_urls)
+        tasks, custom_headers = parse_mirror_command(raw_text, entity_urls=entity_urls)
 
     if not tasks:
         if batch_thumb and os.path.exists(batch_thumb):
@@ -5749,7 +6009,9 @@ async def handler(event):
             "❌ No valid video URLs found.\n\n"
             "Usage:\n"
             "`/mirror https://example.com/movie.mp4`\n"
-            "`/mirror https://example.com/movie.mp4 MyMovie.mp4`\n\n"
+            "`/mirror https://example.com/movie.mp4 MyMovie.mp4`\n"
+            "`/mirror https://example.com/movie.mp4 MyMovie.mp4 ref=https://site.com/`\n"
+            "Or paste a `curl` command after `/mirror`!\n\n"
             "Or reply to a Telegram video:\n"
             "`/mirror Movie.mkv`\n\n"
             "Supported:\n"
@@ -5775,6 +6037,7 @@ async def handler(event):
                 name,
                 batch_thumb,
                 idx == last_idx,
+                custom_headers,
             )
         )
 

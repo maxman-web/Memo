@@ -137,6 +137,25 @@ class MemoMirrorHelperTests(unittest.TestCase):
             ],
         )
 
+    def test_parse_mirror_command_with_ref_flag(self):
+        cmd = f"/mirror {self.SAMPLE_URL} AvengersDoomsday.mp4 ref=https://scenepacks.com/"
+        tasks, headers = memo_main.parse_mirror_command(cmd)
+        self.assertEqual(tasks, [(self.SAMPLE_URL, "AvengersDoomsday.mp4")])
+        self.assertEqual(headers.get("Referer"), "https://scenepacks.com/")
+
+    def test_parse_mirror_command_with_pasted_curl(self):
+        cmd = (
+            "/mirror !curl -L -f \\\n"
+            '  -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" \\\n'
+            '  -H "Referer: https://scenepacks.com/" \\\n'
+            '  -o "/content/drive/MyDrive/EditClips/DoomsDayNew.mp4" \\\n'
+            f'  "{self.SAMPLE_URL}"'
+        )
+        tasks, headers = memo_main.parse_mirror_command(cmd)
+        self.assertEqual(tasks, [(self.SAMPLE_URL, "DoomsDayNew.mp4")])
+        self.assertEqual(headers.get("Referer"), "https://scenepacks.com/")
+        self.assertIn("Chrome/131.0.0.0", headers.get("User-Agent", ""))
+
     def test_doodstream_removed_from_memo_main(self):
         source_text = (REPO_ROOT / "main.py").read_text(encoding="utf-8").lower()
         self.assertNotIn("dood_key", source_text)
